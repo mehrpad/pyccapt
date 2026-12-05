@@ -23,6 +23,8 @@ from pyccapt.calibration.core.correction_models import (
     _predict_voltage_model,
     _voltage_correction_factors,
     bowl_corr,
+    bowl_corr_radial_centered,
+    cubic_bowl_design,
     hybrid_calibration_model,
     robust_fit,
     robust_voltage_fit,
@@ -356,9 +358,20 @@ def multi_peak_bowl_corr_main(
     prominence=100,
     distance=500,
     sampling_mode='polar',
+    surface='auto',
 ):
-    """Bowl correction using multiple auto-detected peaks simultaneously."""
+    """Bowl correction using multiple auto-detected peaks simultaneously.
+
+    ``surface`` selects the bowl surface: ``'auto'`` keeps the previous models
+    (radial with linear terms for polar sampling, quadratic otherwise),
+    ``'radial_centered'`` fits a radial bowl with a free centre, and
+    ``'cubic'`` a full cubic surface in (x, y). The last two need
+    ``fit_mode`` 'curve_fit' or 'robust_fit'.
+    """
     ensure_choice(fit_mode, field_name="fit_mode", allowed=BOWL_FIT_MODES)
+    ensure_choice(surface, field_name="surface", allowed=("auto", "radial_centered", "cubic"))
+    if surface != 'auto' and fit_mode == 'ml_fit':
+        raise CalibrationInputError("surface='radial_centered'/'cubic' needs fit_mode 'curve_fit' or 'robust_fit'")
     calib_arr = variables.get_calibration_array(calibration_mode)
     sampling_mode = _resolve_sampling_mode(sampling_mode, variables)
     dld_x_mm = np.asarray(dld_x) * 10
@@ -426,7 +439,18 @@ def multi_peak_bowl_corr_main(
     y_arr = np.array(all_y_samples)
     t_arr = np.array(all_t_normalized)
 
-    if fit_mode == 'curve_fit':
+    if surface == 'radial_centered':
+        parameters = _fit_centered_radial_bowl(x_arr, y_arr, t_arr, robust=fit_mode == 'robust_fit')
+        parameters['sampling_mode'] = sampling_mode
+    elif surface == 'cubic':
+        design = cubic_bowl_design(x_arr, y_arr)
+        if fit_mode == 'robust_fit':
+            cubic_parameters = _robust_joint_linear_fit(design, t_arr)
+        else:
+            cubic_parameters = np.linalg.lstsq(design, t_arr, rcond=None)[0]
+        parameters = {'model': 'cubic_linear', 'parameters': [float(v) for v in cubic_parameters],
+                      'sampling_mode': sampling_mode}
+    elif fit_mode == 'curve_fit':
         if sampling_mode == 'polar':
             radial_parameters, _ = curve_fit(_radial_bowl_corr, [x_arr, y_arr], t_arr)
             parameters = {
@@ -492,12 +516,44 @@ def multi_peak_bowl_corr_main(
                         detector_input_units='cm converted to mm', formula='finite_xy_array / clipped_positive_bowl_factor'))
     return parameters, n_used
 
-def _joint_feature_matrix(voltage_values, x_values, y_values, voltage_center, voltage_scale, spatial_scale):
-    """Build a smooth joint voltage-plus-detector feature matrix."""
+def _fit_centered_radial_bowl(x_arr, y_arr, t_arr, robust=False):
+    """Fit ``a + b r^2 + c r^4`` around a free centre (x0, y0).
+
+    The start values come from the linear radial fit: with ``b r^2 + d x + e y``
+    the centre is at ``(-d / 2b, -e / 2b)``.
+    """
+    r2 = x_arr**2 + y_arr**2
+    design = np.column_stack([np.ones(len(x_arr)), r2, x_arr, y_arr])
+    start = np.linalg.lstsq(design, t_arr, rcond=None)[0]
+    b0 = start[1] if abs(start[1]) > np.finfo(float).eps else np.finfo(float).eps
+    span = float(max(np.ptp(x_arr), np.ptp(y_arr), np.finfo(float).eps))
+    x0 = float(np.clip(-start[2] / (2.0 * b0), -span, span))
+    y0 = float(np.clip(-start[3] / (2.0 * b0), -span, span))
+    p0 = [float(np.median(t_arr)), float(b0), 0.0, x0, y0]
+    loss = 'soft_l1' if robust else 'linear'
+    f_scale = max(float(np.std(t_arr)), np.finfo(float).eps)
+    fitted, _ = curve_fit(bowl_corr_radial_centered, [x_arr, y_arr], t_arr, p0=p0, method='trf', loss=loss, x_scale='jac',
+                          f_scale=f_scale, maxfev=20000)
+    return {'model': 'radial_centered', 'parameters': [float(v) for v in fitted]}
+
+
+JOINT_FEATURE_NAMES = ('bias', 'v', 'v2', 'x', 'y', 'x2', 'y2', 'xy', 'r2', 'v_r2', 'v_x', 'v_y')
+JOINT_EXTENDED_FEATURE_NAMES = ('v_x2', 'v_xy', 'v_y2', 'x3', 'x2y', 'xy2', 'y3')
+
+
+def _joint_feature_matrix(voltage_values, x_values, y_values, voltage_center, voltage_scale, spatial_scale,
+                          extended_terms=False):
+    """Build a smooth joint voltage-plus-detector feature matrix.
+
+    ``extended_terms`` appends voltage x quadratic and cubic x/y terms
+    (``JOINT_EXTENDED_FEATURE_NAMES``): the detector bowl of straight-path
+    instruments changes with voltage and is of higher than quadratic order.
+    """
     v = (np.asarray(voltage_values, dtype=float) - float(voltage_center)) / float(voltage_scale)
     x = np.asarray(x_values, dtype=float) / float(spatial_scale)
     y = np.asarray(y_values, dtype=float) / float(spatial_scale)
     r2 = x**2 + y**2
+    extra = [v * x**2, v * x * y, v * y**2, x**3, x**2 * y, x * y**2, y**3] if extended_terms else []
     return np.column_stack(
         [
             np.ones(len(v), dtype=float),
@@ -512,7 +568,7 @@ def _joint_feature_matrix(voltage_values, x_values, y_values, voltage_center, vo
             v * r2,
             v * x,
             v * y,
-        ]
+        ] + extra
     )
 
 def _robust_joint_linear_fit(feature_matrix, target):
@@ -535,9 +591,16 @@ def _robust_joint_linear_fit(feature_matrix, target):
 
 def _predict_joint_factors(voltage, x, y, parameters, voltage_center, voltage_scale, spatial_scale,
                            chunk_size=250000):
-    """Apply a fitted surface without constructing a full N-by-12 design."""
+    """Apply a fitted surface without constructing a full N-by-12 design.
+
+    The term set follows from the number of parameters (12 standard, 19 extended).
+    """
     if int(chunk_size) < 1:
         raise CalibrationInputError("Prediction chunk_size must be positive")
+    n_standard, n_extended = len(JOINT_FEATURE_NAMES), len(JOINT_FEATURE_NAMES) + len(JOINT_EXTENDED_FEATURE_NAMES)
+    if len(parameters) not in (n_standard, n_extended):
+        raise CalibrationInputError(f"Joint model needs {n_standard} or {n_extended} parameters, got {len(parameters)}")
+    extended_terms = len(parameters) == n_extended
     factors = np.ones(len(voltage), dtype=float)
     for start in range(0, len(voltage), int(chunk_size)):
         stop = start + int(chunk_size)
@@ -546,7 +609,7 @@ def _predict_joint_factors(voltage, x, y, parameters, voltage_center, voltage_sc
         if not np.any(finite):
             continue
         features = _joint_feature_matrix(vx[finite], xx[finite], yy[finite],
-                                         voltage_center, voltage_scale, spatial_scale)
+                                         voltage_center, voltage_scale, spatial_scale, extended_terms)
         factors[start:stop][finite] = np.clip(features @ parameters, np.finfo(float).eps, None)
     return factors
 
@@ -563,8 +626,13 @@ def joint_voltage_bowl_corr_main(
     prominence=100,
     distance=500,
     sampling_mode='polar',
+    extended_terms=False,
 ):
-    """Fit a smooth combined voltage-plus-detector correction surface from several peaks."""
+    """Fit a smooth combined voltage-plus-detector correction surface from several peaks.
+
+    ``extended_terms=True`` adds voltage x quadratic and cubic x/y terms. Check
+    on held-out data that they help: with few cells they can fit noise.
+    """
     ensure_choice(calibration_mode, field_name="calibration_mode", allowed=["tof", "mc"])
     calib_arr = variables.get_calibration_array(calibration_mode)
     sampling_mode = _resolve_sampling_mode(sampling_mode, variables)
@@ -664,7 +732,11 @@ def joint_voltage_bowl_corr_main(
         1.0,
     )
 
-    feature_matrix = _joint_feature_matrix(v_arr, x_arr, y_arr, voltage_center, voltage_scale, spatial_scale)
+    feature_matrix = _joint_feature_matrix(v_arr, x_arr, y_arr, voltage_center, voltage_scale, spatial_scale,
+                                           extended_terms=bool(extended_terms))
+    if extended_terms and len(t_arr) < 2 * feature_matrix.shape[1]:
+        raise CalibrationInputError(
+            f"Joint fit needs at least {2 * feature_matrix.shape[1]} samples for {feature_matrix.shape[1]} terms")
     parameters = _robust_joint_linear_fit(feature_matrix, t_arr)
     if not np.all(np.isfinite(parameters)):
         raise CalibrationInputError("Joint voltage/bowl fit returned invalid parameters")
@@ -683,7 +755,8 @@ def joint_voltage_bowl_corr_main(
 
     model = {
         'parameters': [float(value) for value in parameters],
-        'feature_names': ['bias', 'v', 'v2', 'x', 'y', 'x2', 'y2', 'xy', 'r2', 'v_r2', 'v_x', 'v_y'],
+        'feature_names': list(JOINT_FEATURE_NAMES) + (list(JOINT_EXTENDED_FEATURE_NAMES) if extended_terms else []),
+        'extended_terms': bool(extended_terms),
         'voltage_center': voltage_center,
         'voltage_scale': voltage_scale,
         'spatial_scale': spatial_scale,

@@ -168,6 +168,36 @@ def bowl_corr_radial(data_xy, a, b, c, d, e):
     return a + b * r2 + c * (r2**2) + d * x + e * y
 
 
+def bowl_corr_radial_centered(data_xy, a, b, c, x0, y0):
+    """Radial bowl with a free centre: ``a + b r^2 + c r^4``, ``r^2 = (x-x0)^2 + (y-y0)^2``.
+
+    ``bowl_corr_radial`` shifts the centre only through its linear terms, which
+    cannot move the r^4 term; on off-centre detectors this leaves a residual.
+    """
+    x = np.asarray(data_xy[0], dtype=float) - x0
+    y = np.asarray(data_xy[1], dtype=float) - y0
+    r2 = x**2 + y**2
+    return a + b * r2 + c * (r2**2)
+
+
+CUBIC_BOWL_TERMS = ((0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3))
+
+
+def cubic_bowl_design(x, y):
+    """Design matrix of the full cubic surface in (x, y); columns follow ``CUBIC_BOWL_TERMS``."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    return np.column_stack([x**i * y**j for i, j in CUBIC_BOWL_TERMS])
+
+
+def bowl_corr_cubic(data_xy, *coefficients):
+    """Full cubic bowl surface in (x, y); also absorbs an off-centre bowl."""
+    coefficients = np.asarray(coefficients, dtype=float)
+    if coefficients.shape[0] != len(CUBIC_BOWL_TERMS):
+        raise ValueError(f"Cubic bowl model requires exactly {len(CUBIC_BOWL_TERMS)} parameters")
+    return cubic_bowl_design(data_xy[0], data_xy[1]) @ coefficients
+
+
 def robust_voltage_fit(dld_high_voltage, dld_t):
     """Perform robust polynomial fitting using a RANSAC pipeline."""
     from sklearn.linear_model import LinearRegression
@@ -273,6 +303,13 @@ def _predict_bowl_model(fit_mode, parameters, dld_x, dld_y):
         if coeffs.shape[0] != 5:
             raise ValueError("Radial bowl model requires exactly 5 parameters")
         return bowl_corr_radial([dld_x, dld_y], *coeffs)
+    if isinstance(parameters, Mapping) and parameters.get("model") == "radial_centered":
+        coeffs = np.asarray(parameters.get("parameters", ()), dtype=float)
+        if coeffs.shape[0] != 5:
+            raise ValueError("Centred radial bowl model requires exactly 5 parameters")
+        return bowl_corr_radial_centered([dld_x, dld_y], *coeffs)
+    if isinstance(parameters, Mapping) and parameters.get("model") == "cubic_linear":
+        return bowl_corr_cubic([dld_x, dld_y], *parameters.get("parameters", ()))
 
     if fit_mode == "curve_fit":
         return bowl_corr([dld_x, dld_y], *parameters)
@@ -471,6 +508,10 @@ __all__ = [
     "voltage_corr",
     "bowl_corr",
     "bowl_corr_radial",
+    "bowl_corr_radial_centered",
+    "bowl_corr_cubic",
+    "cubic_bowl_design",
+    "CUBIC_BOWL_TERMS",
     "robust_voltage_fit",
     "hybrid_calibration_model",
     "robust_fit",

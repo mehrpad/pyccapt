@@ -826,11 +826,12 @@ def call_voltage_bowl_calibration(variables, det_diam, flight_path_length, pulse
             out.clear_output()
             if calibration_mode_widget.value == 'tof_calib':
                 # Step 1: Naive flight-path + voltage factor correction
-                variables.dld_t_calib = calibration.initial_calibration(variables.data, flight_path_length_value)
+                variables.dld_t_calib = calibration.initial_calibration(
+                    variables.data, flight_path_length_value, t0_ns=t0)
                 from pyccapt.calibration.core.calibration_metadata import record_step
                 record_step(variables, 'initial_tof_normalization', status='working', parameters={
-                    'flight_path_length_mm': flight_path_length_value, 'input': 'raw t (ns)',
-                    'formula': 't * sqrt(mean(L2+x2+y2)/(L2+x2+y2)) * sqrt(V/mean(V))',
+                    'flight_path_length_mm': flight_path_length_value, 'input': 'raw t (ns)', 't0_ns': float(t0),
+                    'formula': '(t - t0) * sqrt(mean(L2+x2+y2)/(L2+x2+y2)) * sqrt(V/mean(V)) + t0',
                     'detector_input_units': 'cm converted to mm'})
                 print('Initial ToF calibration is done')
                 # Step 2: Re-select peak window on the corrected data

@@ -261,6 +261,18 @@ def _template_shift_scores(values, template, shift_grid, cell_weights=None, work
     return scores
 
 
+def _apply_relative_shift(values, relative_shift):
+    """Remove a relative (ppm-like) shift: ``values * exp(-relative_shift)``.
+
+    The temporal and spatial fits measure a shift in Da (or ns) on one peak
+    template and return it divided by that peak's centre. Applying it in log
+    space corrects every mass by the same fraction, as CALIBRATION.md
+    documents; subtracting the Da shift from all masses would over-correct
+    lighter and under-correct heavier ions.
+    """
+    return np.asarray(values, dtype=float) * np.exp(-np.asarray(relative_shift, dtype=float))
+
+
 def _estimate_shift_from_template(local_values, template):
     values = np.asarray(local_values, dtype=float)
     values = values[np.isfinite(values)]
@@ -353,7 +365,7 @@ def _fit_temporal_residual(calibration_array, template, n_windows, overlap, min_
     unique_x = np.unique(x_obs)
     if unique_x.size < 4:
         correction = np.interp(np.arange(len(calibration_array)), x_obs, y_centered)
-        return correction, {
+        return correction / template.center, {
             "n_observations": len(x_obs),
             "peak_center": template.center,
             "scale": observations.get("scale", 1.0),
@@ -368,7 +380,7 @@ def _fit_temporal_residual(calibration_array, template, n_windows, overlap, min_
     )
     correction = spline(np.arange(len(calibration_array), dtype=float))
     max_abs = max(np.nanstd(y_centered) * 4.0, np.nanpercentile(np.abs(y_centered), 95) * 1.5, 1e-6)
-    return np.clip(correction, -max_abs, max_abs), {
+    return np.clip(correction, -max_abs, max_abs) / template.center, {
         "n_observations": len(x_obs),
         "peak_center": template.center,
         "scale": observations.get("scale", 1.0),
@@ -511,12 +523,12 @@ def _fit_spatial_residual(calibration_array, template, x_det_cm, y_det_cm, grid_
     )
     # Interpolate the smooth shift map at every ion's position. Partial
     # rows have NaN coords -> NaN correction; force them to 0 so the
-    # final ``mc - correction`` step leaves their uncalibrated value
+    # final relative-shift step leaves their uncalibrated value
     # untouched rather than NaN-poisoning them.
     correction = interp(np.column_stack([x_mm, y_mm]))
     correction = np.where(finite_xy_per_ion, correction, 0.0)
     max_abs = max(np.nanpercentile(np.abs(correction), 95) * 1.5, 1e-6)
-    return np.clip(correction, -max_abs, max_abs), {
+    return np.clip(correction, -max_abs, max_abs) / template.center, {
         "n_cells": best_payload["n_cells"],
         "peak_center": template.center,
         "scale": best_payload["scale"],
@@ -563,7 +575,7 @@ def _select_candidate_two_pass(
     # Phase 1 — fast prescreen.
     fast_scored = []
     for spec in candidate_specs:
-        candidate_arr = current_array - spec["correction"]
+        candidate_arr = _apply_relative_shift(current_array, spec["correction"])
         fast_q = _evaluate_quality(
             candidate_arr, reference_peaks,
             above_ceiling_strategy=above_ceiling_strategy,
@@ -579,7 +591,7 @@ def _select_candidate_two_pass(
     finalists = []
     diag = []
     for score, spec in fast_scored[:k]:
-        candidate_arr = current_array - spec["correction"]
+        candidate_arr = _apply_relative_shift(current_array, spec["correction"])
         full_q = _evaluate_quality(
             candidate_arr, reference_peaks,
             above_ceiling_strategy=above_ceiling_strategy,
@@ -771,7 +783,7 @@ def adaptive_residual_calibration(
         else:
             temporal_candidates = []
             for spec in temporal_specs:
-                candidate_arr = current_array - spec["correction"]
+                candidate_arr = _apply_relative_shift(current_array, spec["correction"])
                 cand_quality = _evaluate_quality(
                     candidate_arr, round_reference_peaks,
                     above_ceiling_strategy=above_ceiling_strategy,
@@ -786,7 +798,7 @@ def adaptive_residual_calibration(
                 temporal_candidates.append({**spec, "quality": cand_quality})
             best_temporal = _best_candidate(temporal_candidates, round_quality)
         if best_temporal is not None:
-            current_array = current_array - best_temporal["correction"]
+            current_array = _apply_relative_shift(current_array, best_temporal["correction"])
             round_quality = dict(best_temporal["quality"])
             temporal_info = best_temporal["info"]
             round_steps.append(best_temporal["label"])
@@ -863,7 +875,7 @@ def adaptive_residual_calibration(
             else:
                 spatial_candidates = []
                 for spec in spatial_specs:
-                    candidate_arr = current_array - spec["correction"]
+                    candidate_arr = _apply_relative_shift(current_array, spec["correction"])
                     cand_quality = _evaluate_quality(
                         candidate_arr, round_reference_peaks,
                         above_ceiling_strategy=above_ceiling_strategy,
@@ -878,7 +890,7 @@ def adaptive_residual_calibration(
                     spatial_candidates.append({**spec, "quality": cand_quality})
                 best_spatial = _best_candidate(spatial_candidates, round_quality)
             if best_spatial is not None:
-                current_array = current_array - best_spatial["correction"]
+                current_array = _apply_relative_shift(current_array, best_spatial["correction"])
                 round_quality = dict(best_spatial["quality"])
                 spatial_quality = best_spatial["quality"]
                 spatial_info = best_spatial["info"]
@@ -946,7 +958,7 @@ def adaptive_residual_calibration(
                     )
                     if candidate_info.get("n_observations", 0) < 4:
                         continue
-                    temporal_candidate = current_array - temporal_correction
+                    temporal_candidate = _apply_relative_shift(current_array, temporal_correction)
                     cand_quality = _evaluate_quality(
                         temporal_candidate, round_reference_peaks,
                         above_ceiling_strategy=above_ceiling_strategy,
@@ -960,7 +972,7 @@ def adaptive_residual_calibration(
                     })
                 best_temporal = _best_candidate(temporal_candidates, round_quality)
                 if best_temporal is not None:
-                    current_array = current_array - best_temporal["correction"]
+                    current_array = _apply_relative_shift(current_array, best_temporal["correction"])
                     round_steps.append(best_temporal["label"])
                     accepted_steps.extend(round_steps)
                     iteration_history.append({

@@ -10,6 +10,13 @@ Implementation: `calibration/core/multireference_tof.py`,
 `calibration/core/guided_calibration.py`, and the notebook helper
 `calibration/tutorials/tutorials_helpers/helper_guided_calibration.py`.
 
+This model fits **one global** t0. On straight-path runs the effective t0 can vary
+over the run and across the detector (2026-12 audit, `docs/calibration_audit_2026-12/`).
+For that case `calibration/core/sqrt_mass_calibration.py` fits a scale and an offset
+in sqrt(m/q) per acquisition chunk and per detector cell; the offset acts as a local
+effective t0. See "Multi-reference calibration in sqrt(m/q)" in
+`pyccapt/calibration/CALIBRATION.md`.
+
 ## Physical model and units
 
 Let $m_i$ be the known mass-to-charge in Da, $t_i$ the **raw** measured

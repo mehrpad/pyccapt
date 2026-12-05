@@ -36,8 +36,14 @@ def plot_fdm(x, y, variables, save, bins_s, index_fig, figure_size=(5, 4)):
         )
     plt.show()
 
-def initial_calibration(data, flight_path_length):
+def initial_calibration(data, flight_path_length, t0_ns=0.0):
     """Compute initial time-of-flight calibration factors.
+
+    The flight-path and voltage factors scale the true flight time
+    ``t - t0``, not the raw time: ``(t - t0) * factor + t0``. Scaling raw
+    ``t`` leaves an error of about ``t0 / t * (1 - factor)``, which grows
+    towards the detector edge and is larger for light ions. ``t0_ns`` is the
+    instrument time offset; the default 0.0 reproduces the previous result.
 
     Partial-recovered rows (NaN x_det / y_det) yield NaN ``d_values``;
     using ``np.mean(d_values)`` would then poison every row's flight-path
@@ -46,6 +52,9 @@ def initial_calibration(data, flight_path_length):
     finite per-ion factor of 1.0 so their uncalibrated t survives.
     """
     flight_path_length = ensure_positive(flight_path_length, field_name="flight_path_length")
+    t0_ns = float(t0_ns)
+    if not np.isfinite(t0_ns):
+        raise CalibrationInputError("t0_ns must be finite")
     v_dc = data["high_voltage (V)"].to_numpy(dtype=float)
     t_values = data["t (ns)"].to_numpy(dtype=float)
     x_det = data["x_det (cm)"].to_numpy() * 10
@@ -67,7 +76,7 @@ def initial_calibration(data, flight_path_length):
     # every valid event. Keep unavailable results explicit for downstream masks.
     init_voltage_factor = np.full(v_dc.shape, np.nan, dtype=float)
     init_voltage_factor[valid_voltage] = np.sqrt(v_dc[valid_voltage] / np.mean(v_dc[valid_voltage]))
-    return t_values * init_flight_path_factor * init_voltage_factor
+    return (t_values - t0_ns) * init_flight_path_factor * init_voltage_factor + t0_ns
 
 def _plot_scatter(x_values, y_values, x_label, y_label, variables, save, stem, fig_size):
     """Plot and optionally save a detector-vs-signal scatter view."""
